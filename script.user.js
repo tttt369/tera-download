@@ -1,12 +1,12 @@
 // ==UserScript==
-// @name         TeraBox DevTools Helper & Direct Download Menu
-// @version      0.0
+// @name         tera-download
+// @version      0.4
 // @description  Simple script that downlaod terabox file without app
-// @namespace    http://tampermonkey.net/
+// @namespace    https://github.com/tttt369/tera-download
 // @run-at       document-start
+// @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
-// @grant        unsafeWindow
 // @match        *://*.1024-terabox.com/*
 // @match        *://*.1024terabox.com/*
 // @match        *://*.1024tera.com/*
@@ -46,174 +46,287 @@
 (function() {
     'use strict';
 
-    function download_file(url, filename) {
-        if (!url.length) return
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-    }
+    const UTIL = {
+        update_menu() {
+            function register(label, handler) {
+                const id = GM_registerMenuCommand(label, handler);
+                STATE.registeredMenuIds.push(id);
+            };
 
-    function update_menu(files) {
-        registeredMenuIds.forEach(id => {
-            GM_unregisterMenuCommand(id);
-        })
+            STATE.registeredMenuIds.forEach(GM_unregisterMenuCommand);
+            STATE.registeredMenuIds = [];
 
-        registeredMenuIds = []
-        files.forEach(item  => {
-            let menu = GM_registerMenuCommand(item.name, () => { download_file(item.url, item.name); });
-            registeredMenuIds.push(menu);
-        });
-    }
+            const data = Object.values(STATE.data);
+            const [filteredData] = UTIL.clean_data(data)
+            if (!filteredData.length) return;
 
-    function response_parse(data) {
-        if (!data) return
+            filteredData.slice(0, 9).forEach(dict => {
+                register(dict.name, () => UTIL.batch_download([dict]));
+            });
 
-        const files = []
-        if (data.error_msg && data.error_msg !== "succ") {
-            files.push({ name: "you need to login to download", url: "" });
-        }
-        else if (data.list) {
-            data.list.forEach(item => {
-                if (item.isdir) {
-                    files.push({ name: `${item.server_filename} is dir, open dir to get download link`, url: "" });
+            register("download all", () => {
+                UTIL.batch_download(data);
+            });
+        },
+        clean_data(data) {
+            const dirData = []
+            const filteredData = data.filter(dict => {
+                if (dict.isdir) {
+                    dirData.push(dict.name)
+                    return false
                 }
-                else if (item.dlink) {
-                    fileLinkMap[item.server_filename] = item.dlink;
-                    files.push({ name: item.server_filename, url: item.dlink });
+                return true
+            })
+            const log = dirData.length ? `${dirData.join(", ")} is folder, open folder to get download link` : ""
+            return [filteredData, log]
+        },
+        async batch_download(data) {
+            if (!UTIL.check()) return;
+
+            const [filteredData, log] = UTIL.clean_data(data)
+            if (log.length) alert(log)
+
+            for (const [idx, dict] of filteredData.entries()) {
+                if (!dict || !dict.url) continue;
+
+                if (idx > 0) {
+                    await new Promise(r => setTimeout(r, 2000));
+                }
+                UTIL.download_file(dict.url, dict.name);
+            }
+        },
+        download_file(url, filename) {
+            if (!url.length) return
+
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+        },
+        parse_response(data) {
+            if (data.error_msg && data.error_msg !== TARGET.succMsg) {
+                STATE.islogin = false;
+            }
+            if (!data.list) return;
+
+            data.list.forEach(dict => {
+                const fsId = String(dict.fs_id);
+
+                if (dict.isdir) {
+                    STATE.data[fsId] = {
+                        name: dict.server_filename,
+                        url: "",
+                        isdir: 1,
+                    };
+                }
+                else if (dict.dlink) {
+                    STATE.data[fsId] = {
+                        name: dict.server_filename,
+                        url: dict.dlink,
+                        isdir: 0,
+                    };
                 }
             });
+
+            UTIL.update_menu();
+        },
+        check() {
+            if (!STATE.islogin) {
+                alert("you need to login to download")
+                return 0
+            }
+            return 1
+        },
+        get_query(url, param) {
+            const params = new URL(url).searchParams;
+            const fid = params.get(param);
+            return fid
         }
-        update_menu(files);
     }
 
-    function intercept_xhr() {
-        function handle_xhr_response(xhr) {
-            const url = xhr._url;
-
-            if (!url) return;
-
-            const responseData = JSON.parse(xhr.responseText);
-
-            if (url.includes("/membership/proxy/user?") || url.includes("/share/list?")) {
-                response_parse(responseData);
-            }
-        }
-
-        const xhrProto = win.XMLHttpRequest.prototype;
-        const originalOpen = xhrProto.open;
-        const originalSend = xhrProto.send;
-
-        xhrProto.open = function (method, url) {
-            this._url = url;
-            return originalOpen.apply(this, arguments);
-        };
-
-        xhrProto.send = function (body) {
-            this.addEventListener("load", function () {
-                handle_xhr_response(this);
-            });
-            return originalSend.apply(this, arguments);
-        };
-    }
-
-    function disable_debugger_constructor() {
-        const originalConstructor = win.Function.prototype.constructor;
-
-        win.Function.prototype.constructor = function (str) {
-            if (str && str.includes('debugger')) {
-                return function () {};
-            }
-            return originalConstructor.apply(this, arguments);
-        };
-    }
-
-    function protect_keyboard_shortcut() {
-        win.addEventListener('keydown', function(e) {
-            if (e.keyCode === 123 || (e.ctrlKey && e.shiftKey && e.keyCode === 73)) {
-                e.stopImmediatePropagation();
-            }
-        }, true);
-    }
-
-    function protect_right_click() {
-        win.addEventListener('contextmenu', function(e) {
-            e.stopImmediatePropagation();
-        }, true);
-    }
-
-    function spoof_window_size() {
-        Object.defineProperty(win, "outerWidth", {
-            get: function () {
-                return win.innerWidth;
-            }
-        });
-
-        Object.defineProperty(win, "outerHeight", {
-            get: function () {
-                return win.innerHeight;
-            }
-        });
-    }
-
-    function block_anti_debug_intervals() {
-        const originalSetInterval = win.setInterval;
-        win.setInterval = function(fn, delay) {
-            if (typeof fn === 'function') {
-                const fnStr = fn.toString();
-                if (delay === 2000 && (fnStr.includes('outerWidth') || fnStr.includes('debugger'))) {
-                    console.log("[System] Anti-debug loop blocked.");
-                    return null;
+    const INTERCEPT = {
+        xhr() {
+            function handle_xhr_response(xhr) {
+                const url = xhr._url;
+                if (url.includes(TARGET.membership) || url.includes(TARGET.list)) {
+                    const responseData = JSON.parse(xhr.responseText);
+                    UTIL.parse_response(responseData);
                 }
             }
-            return originalSetInterval.apply(this, arguments);
-        };
-    }
 
-    function override_default_download() {
-        document.addEventListener('click', async function(e) {
-            const downloadBtn = e.target.closest('.action-bar-download');
-            if (downloadBtn) {
+            const xhrProto = STATE.win.XMLHttpRequest.prototype;
+            const originalOpen = xhrProto.open;
+            const originalSend = xhrProto.send;
+
+            xhrProto.open = function(method, url) {
+                this._url = url;
+                return originalOpen.apply(this, arguments);
+            };
+
+            xhrProto.send = function(body) {
+                this.addEventListener("load", function() {
+                    handle_xhr_response(this);
+                });
+                return originalSend.apply(this, arguments);
+            };
+        },
+        default_download() {
+            document.addEventListener('click', async function(e) {
+                const downloadBtn = e.target.closest(TARGET.downloadClass);
+                if (!downloadBtn) return;
+
                 e.preventDefault();
                 e.stopPropagation();
                 e.stopImmediatePropagation();
 
-                const selectedItems = document.querySelectorAll('.common-file-item.selected');
-
-                if (selectedItems.length === 0) {
+                const selectedElem = document.querySelectorAll(TARGET.selectedCss);
+                if (selectedElem.length === 0) {
                     alert('please select file');
                     return;
                 }
 
-                let count = 0;
-                for (const item of selectedItems) {
-                    const nameEl = item.querySelector('.file-item-name-link');
-                    if (nameEl) {
-                        const fileName = nameEl.textContent.trim();
-                        const downloadUrl = fileLinkMap[fileName];
-                        await new Promise(resolve => setTimeout(resolve, count * 8000)); 
-                        download_file(downloadUrl, fileName);
-                        count++;
+                const dataToDownload = [];
+                for (const elem of selectedElem) {
+                    let data = null;
+                    const nameElem = elem.querySelector(TARGET.fileNameClass);
+                    const name = nameElem ? nameElem.textContent.trim() : "";
+
+                    const srcElem = elem.querySelector(TARGET.fileIdclass);
+                    const fsId = srcElem ? UTIL.get_query(srcElem.src, "fid") : null;
+
+                    if (fsId && STATE.data[fsId]) {
+                        data = STATE.data[fsId];
+                    } else {
+                        data = Object.values(STATE.data).find(f => f.name === name);
                     }
+
+                    if (data) dataToDownload.push(data);
                 }
-            } 
-        }, true);
+
+                UTIL.batch_download(dataToDownload);
+            }, true);
+        },
+        directory() {
+            function start_body_observer() {
+                if (document.body) {
+                    bodyObserver.observe(document.body, {
+                        childList: true,
+                        subtree: true,
+                        characterData: true
+                    });
+                }
+            }
+            function debounced_update_menu() {
+                if (timeoutId) clearTimeout(timeoutId);
+                timeoutId = setTimeout(() => {
+                    UTIL.update_menu();
+                }, 500);
+            }
+
+            let currentTarget = null;
+            let timeoutId = null;
+
+            const bodyObserver = new MutationObserver(() => {
+                const newTarget = document.querySelector(TARGET.directoryClass);
+
+                if (!newTarget) return;
+
+                if (newTarget !== currentTarget) {
+                    currentTarget = newTarget;
+                    
+                    debounced_update_menu();
+                }
+            });
+
+
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', start_body_observer);
+            } else {
+                start_body_observer();
+            }
+        }
     }
 
+    const UNBLOCK = {
+        constructor() {
+            function spoof_window_size() {
+                Object.defineProperty(STATE.win, "outerWidth", {
+                    get: function() {
+                        return STATE.win.innerWidth;
+                    }
+                });
 
-    let fileLinkMap = {}
+                Object.defineProperty(STATE.win, "outerHeight", {
+                    get: function() {
+                        return STATE.win.innerHeight;
+                    }
+                });
+            }
 
-    // you need to use unsafeWindow to unblock debugger detection.
-    const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-    let registeredMenuIds = [GM_registerMenuCommand( "Initializing...", () => {})]
+            function block_anti_debug_intervals() {
+                const originalSetInterval = STATE.win.setInterval;
+                STATE.win.setInterval = function(fn, delay) {
+                    if (typeof fn === 'function') {
+                        const fnStr = fn.toString();
+                        if (delay === 2000 && (fnStr.includes('outerWidth') || fnStr.includes('debugger'))) {
+                            console.log("Anti-debug loop blocked.");
+                            return null;
+                        }
+                    }
+                    return originalSetInterval.apply(this, arguments);
+                };
+            }
 
-    intercept_xhr();
-    disable_debugger_constructor();
-    protect_keyboard_shortcut();
-    protect_right_click();
-    spoof_window_size();
-    block_anti_debug_intervals();
-    override_default_download();
+            const originalConstructor = STATE.win.Function.prototype.constructor;
+            STATE.win.Function.prototype.constructor = function(str) {
+                if (str && str.includes('debugger')) {
+                    return function() {};
+                }
+                return originalConstructor.apply(this, arguments);
+            };
+
+            spoof_window_size()
+            block_anti_debug_intervals()
+        },
+        keyboard() {
+            STATE.win.addEventListener('keydown', function(e) {
+                if (e.keyCode === 123 || (e.ctrlKey && e.shiftKey && e.keyCode === 73)) {
+                    e.stopImmediatePropagation();
+                }
+            }, true);
+        },
+        click() {
+            STATE.win.addEventListener('contextmenu', function(e) {
+                e.stopImmediatePropagation();
+            }, true);
+        },
+    }
+
+    const STATE = {
+        // you need to use unsafeWindow to unblock debugger detection.
+        win: typeof unsafeWindow !== 'undefined' ? unsafeWindow : window,
+        registeredMenuIds: [GM_registerMenuCommand("Initializing...", () => {})],
+        data: {},
+        islogin: true,
+    }
+
+    const TARGET = {
+        membership: "/membership/proxy/user?",
+        list: "/share/list?",
+        succMsg: "succ",
+        downloadClass: ".download-btn",
+        selectedCss: ".file-item-listmode.checked",
+        fileNameClass: ".file-item-name",
+        fileIdclass: ".file-icon-img",
+        directoryClass: '.breadcrumb-item.is-current'
+    }
+
+    INTERCEPT.xhr()
+    UNBLOCK.constructor()
+    UNBLOCK.click()
+    UNBLOCK.keyboard()
+    INTERCEPT.default_download()
+    INTERCEPT.directory()
 })();

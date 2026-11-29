@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         tera-download
-// @version      0.4
-// @description  Simple script that downlaod terabox file without app
+// @version      0.5
+// @description  downlaod terabox file without app
 // @namespace    https://github.com/tttt369/tera-download
 // @run-at       document-start
 // @grant        unsafeWindow
@@ -51,40 +51,50 @@
             function register(label, handler) {
                 const id = GM_registerMenuCommand(label, handler);
                 STATE.registeredMenuIds.push(id);
-            };
+            }
 
             STATE.registeredMenuIds.forEach(GM_unregisterMenuCommand);
             STATE.registeredMenuIds = [];
 
             const data = Object.values(STATE.data);
-            const [filteredData] = UTIL.clean_data(data)
-            if (!filteredData.length) return;
+            const [filteredData, log] = UTIL.clean_data(data);
+
+            if (!filteredData.length) {
+                const hint = !STATE.islogin
+                    ? "Please log in to download"
+                    : (log || "No downloadable files yet (click to rescan)");
+                register(hint, () => UTIL.update_menu());
+                return;
+            }
 
             filteredData.slice(0, 9).forEach(dict => {
                 register(dict.name, () => UTIL.batch_download([dict]));
             });
 
-            register("download all", () => {
-                UTIL.batch_download(data);
-            });
+            register("Download all", () => UTIL.batch_download(data));
+            register("Refresh file list", () => UTIL.update_menu());
         },
+
         clean_data(data) {
-            const dirData = []
+            const dirData = [];
             const filteredData = data.filter(dict => {
                 if (dict.isdir) {
-                    dirData.push(dict.name)
-                    return false
+                    dirData.push(dict.name);
+                    return false;
                 }
-                return true
-            })
-            const log = dirData.length ? `${dirData.join(", ")} is folder, open folder to get download link` : ""
-            return [filteredData, log]
+                return true;
+            });
+            const log = dirData.length
+                ? `${dirData.join(", ")} is folder, open folder to get download link`
+                : "";
+            return [filteredData, log];
         },
+
         async batch_download(data) {
             if (!UTIL.check()) return;
 
-            const [filteredData, log] = UTIL.clean_data(data)
-            if (log.length) alert(log)
+            const [filteredData, log] = UTIL.clean_data(data);
+            if (log.length) alert(log);
 
             for (const [idx, dict] of filteredData.entries()) {
                 if (!dict || !dict.url) continue;
@@ -95,8 +105,9 @@
                 UTIL.download_file(dict.url, dict.name);
             }
         },
+
         download_file(url, filename) {
-            if (!url.length) return
+            if (!url.length) return;
 
             const a = document.createElement("a");
             a.href = url;
@@ -105,6 +116,7 @@
             a.click();
             document.body.removeChild(a);
         },
+
         parse_response(data) {
             if (data.error_msg && data.error_msg !== TARGET.succMsg) {
                 STATE.islogin = false;
@@ -132,19 +144,74 @@
 
             UTIL.update_menu();
         },
+
+        parse_initial_state() {
+            const win = STATE.win;
+            const state = win.__INITIAL_STATE__;
+            if (!state || typeof state !== 'object') return 0;
+
+            const root = (state.pinia && state.pinia.share)
+                ? state.pinia.share
+                : state;
+
+            const seen = new WeakSet();
+            let added = 0;
+
+            const walk = (node) => {
+                if (!node || typeof node !== 'object') return;
+                if (seen.has(node)) return;
+                seen.add(node);
+
+                if (node.fs_id && node.server_filename) {
+                    const fsId = String(node.fs_id);
+                    const isDir = Number(node.isdir) === 1;
+                    const prev = STATE.data[fsId];
+
+                    if (isDir) {
+                        if (!prev) {
+                            STATE.data[fsId] = {
+                                name: node.server_filename,
+                                url: "",
+                                isdir: 1,
+                            };
+                            added++;
+                        }
+                    } else if (node.dlink) {
+                        if (!prev || !prev.url) {
+                            STATE.data[fsId] = {
+                                name: node.server_filename,
+                                url: node.dlink,
+                                isdir: 0,
+                            };
+                            added++;
+                        }
+                    }
+                }
+
+                for (const k in node) {
+                    if (Object.prototype.hasOwnProperty.call(node, k)) {
+                        walk(node[k]);
+                    }
+                }
+            };
+
+            walk(root);
+            return added;
+        },
+
         check() {
             if (!STATE.islogin) {
-                alert("you need to login to download")
-                return 0
+                alert("you need to login to download");
+                return 0;
             }
-            return 1
+            return 1;
         },
+
         get_query(url, param) {
-            const params = new URL(url).searchParams;
-            const fid = params.get(param);
-            return fid
+            try { return new URL(url).searchParams.get(param); }
+            catch { return null; }
         }
-    }
+    };
 
     const INTERCEPT = {
         xhr() {
@@ -172,6 +239,20 @@
                 return originalSend.apply(this, arguments);
             };
         },
+
+        initial_state() {
+            const win = STATE.win;
+
+            const refresh = () => {
+                if (UTIL.parse_initial_state() > 0) UTIL.update_menu();
+            };
+
+            if (win.__INITIAL_STATE__) {
+                refresh();
+                return;
+            }
+        },
+
         default_download() {
             document.addEventListener('click', async function(e) {
                 const downloadBtn = e.target.closest(TARGET.downloadClass);
@@ -182,32 +263,38 @@
                 e.stopImmediatePropagation();
 
                 const selectedElem = document.querySelectorAll(TARGET.selectedCss);
+
                 if (selectedElem.length === 0) {
-                    alert('please select file');
+                    const allFiles = Object.values(STATE.data)
+                        .filter(f => !f.isdir && f.url);
+                    if (allFiles.length === 0) {
+                        alert('please select file');
+                        return;
+                    }
+                    UTIL.batch_download(allFiles);
                     return;
                 }
 
                 const dataToDownload = [];
                 for (const elem of selectedElem) {
-                    let data = null;
                     const nameElem = elem.querySelector(TARGET.fileNameClass);
                     const name = nameElem ? nameElem.textContent.trim() : "";
 
                     const srcElem = elem.querySelector(TARGET.fileIdclass);
-                    const fsId = srcElem ? UTIL.get_query(srcElem.src, "fid") : null;
+                    let fsId = null;
 
-                    if (fsId && STATE.data[fsId]) {
-                        data = STATE.data[fsId];
-                    } else {
-                        data = Object.values(STATE.data).find(f => f.name === name);
-                    }
+                    try {
+                        fsId = srcElem ? UTIL.get_query(srcElem.src, "fid") : null; 
+                    } catch (_) {}
 
+                    let data = (fsId && STATE.data[fsId])
+                            || Object.values(STATE.data).find(f => f.name === name);
                     if (data) dataToDownload.push(data);
                 }
-
                 UTIL.batch_download(dataToDownload);
             }, true);
         },
+
         directory() {
             function start_body_observer() {
                 if (document.body) {
@@ -230,16 +317,13 @@
 
             const bodyObserver = new MutationObserver(() => {
                 const newTarget = document.querySelector(TARGET.directoryClass);
-
                 if (!newTarget) return;
 
                 if (newTarget !== currentTarget) {
                     currentTarget = newTarget;
-                    
                     debounced_update_menu();
                 }
             });
-
 
             if (document.readyState === 'loading') {
                 document.addEventListener('DOMContentLoaded', start_body_observer);
@@ -247,7 +331,7 @@
                 start_body_observer();
             }
         }
-    }
+    };
 
     const UNBLOCK = {
         constructor() {
@@ -287,9 +371,10 @@
                 return originalConstructor.apply(this, arguments);
             };
 
-            spoof_window_size()
-            block_anti_debug_intervals()
+            spoof_window_size();
+            block_anti_debug_intervals();
         },
+
         keyboard() {
             STATE.win.addEventListener('keydown', function(e) {
                 if (e.keyCode === 123 || (e.ctrlKey && e.shiftKey && e.keyCode === 73)) {
@@ -297,20 +382,21 @@
                 }
             }, true);
         },
+
         click() {
             STATE.win.addEventListener('contextmenu', function(e) {
                 e.stopImmediatePropagation();
             }, true);
         },
-    }
+    };
 
     const STATE = {
         // you need to use unsafeWindow to unblock debugger detection.
         win: typeof unsafeWindow !== 'undefined' ? unsafeWindow : window,
-        registeredMenuIds: [GM_registerMenuCommand("Initializing...", () => {})],
+        registeredMenuIds: [],
         data: {},
         islogin: true,
-    }
+    };
 
     const TARGET = {
         membership: "/membership/proxy/user?",
@@ -321,12 +407,15 @@
         fileNameClass: ".file-item-name",
         fileIdclass: ".file-icon-img",
         directoryClass: '.breadcrumb-item.is-current'
-    }
+    };
 
-    INTERCEPT.xhr()
-    UNBLOCK.constructor()
-    UNBLOCK.click()
-    UNBLOCK.keyboard()
-    INTERCEPT.default_download()
-    INTERCEPT.directory()
+    INTERCEPT.xhr();
+    UNBLOCK.constructor();
+    UNBLOCK.click();
+    UNBLOCK.keyboard();
+    INTERCEPT.default_download();
+    INTERCEPT.directory();
+    INTERCEPT.initial_state();
+
+    UTIL.update_menu();
 })();
